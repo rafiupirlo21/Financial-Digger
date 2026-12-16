@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APP_DIR = Path.home() / ".transaction_review"
 DB_PATH = APP_DIR / "ledger.sqlite3"
 CATEGORIES = [
@@ -303,7 +303,7 @@ class TransactionReviewApp(tk.Tk):
         menu.add_cascade(label="Help", menu=help_menu)
         self.config(menu=menu)
         self.geometry("1050x760")
-        self.minsize(850, 620)
+        self.minsize(760, 520)
         self.configure(bg="#f4f6fa")
         self.ledger = Ledger()
         self.current_id: int | None = None
@@ -320,12 +320,14 @@ class TransactionReviewApp(tk.Tk):
         self._build()
         self.refresh_everything()
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.after(1500, lambda: self.check_updates(silent=True))
 
-    def check_updates(self):
+    def check_updates(self, silent=False):
         config = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "release_repo.txt"
         repo = config.read_text().strip() if config.exists() else ""
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-            messagebox.showinfo("Updates", "No release repository configured. Build using the GitHub release workflow.")
+            if not silent:
+                messagebox.showinfo("Updates", "No release repository configured. Build using the GitHub release workflow.")
             return
         def worker():
             try:
@@ -340,12 +342,13 @@ class TransactionReviewApp(tk.Tk):
                     if newer:
                         if messagebox.askyesno("Update available", f"Version {tag} is available. Open the release page to download the installer?"):
                             webbrowser.open(f"https://github.com/{repo}/releases/tag/v{tag}")
-                    else:
+                    elif not silent:
                         messagebox.showinfo("Updates", "You are up to date.")
                 self.after(0, show)
             except Exception as exc:
                 error = str(exc)
-                self.after(0, lambda: messagebox.showerror("Update check failed", error))
+                if not silent:
+                    self.after(0, lambda: messagebox.showerror("Update check failed", error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _close(self):
@@ -361,18 +364,18 @@ class TransactionReviewApp(tk.Tk):
         style.configure("Hero.TLabel", font=("Arial", 22, "bold"))
         style.configure("Money.TLabel", font=("Arial", 24, "bold"), foreground="#1757ad")
         style.configure("Secondary.TLabel", foreground="#62718a", font=("Arial", 10))
-        style.configure("TButton", font=("Arial", 10), padding=(12, 8))
+        style.configure("TButton", font=("Arial", 10), padding=(10, 5))
         style.configure("Primary.TButton", background="#1761ca", foreground="white", font=("Arial", 11, "bold"))
         style.map("Primary.TButton", background=[("active", "#0c4da8")], foreground=[("active", "white")])
         style.configure("TNotebook", background="#f4f6fa", borderwidth=0)
-        style.configure("TNotebook.Tab", font=("Arial", 11), padding=(18, 10))
+        style.configure("TNotebook.Tab", font=("Arial", 11), padding=(12, 6))
         style.configure("Treeview", font=("Arial", 10), rowheight=29)
         style.configure("Treeview.Heading", font=("Arial", 10, "bold"), padding=8)
         style.configure("TEntry", padding=6)
         style.configure("TCombobox", padding=6)
 
     def _build(self):
-        outer = ttk.Frame(self, padding=22)
+        outer = ttk.Frame(self, padding=12)
         outer.pack(fill="both", expand=True)
         heading = ttk.Frame(outer)
         heading.pack(fill="x", pady=(0, 9))
@@ -380,11 +383,11 @@ class TransactionReviewApp(tk.Tk):
         ttk.Button(heading, text="+ Add manually", command=self.add_manual).pack(side="right", padx=(8, 0))
         ttk.Button(heading, text="Import bank CSV", style="Primary.TButton", command=self.import_csv).pack(side="right")
         self.summary_label = ttk.Label(outer, style="Secondary.TLabel")
-        self.summary_label.pack(anchor="w", pady=(0, 16))
+        self.summary_label.pack(anchor="w", pady=(0, 6))
         self._build_filters(outer)
         self.tabs = ttk.Notebook(outer)
         self.tabs.pack(fill="both", expand=True)
-        self.review_tab = ttk.Frame(self.tabs, padding=(12, 20))
+        self.review_tab = ttk.Frame(self.tabs, padding=(10, 8))
         self.owed_tab = ttk.Frame(self.tabs, padding=(12, 20))
         self.done_tab = ttk.Frame(self.tabs, padding=(12, 20))
         self.tabs.add(self.review_tab, text="Review inbox")
@@ -502,8 +505,27 @@ class TransactionReviewApp(tk.Tk):
     def _build_review(self):
         self.progress_label = ttk.Label(self.review_tab, style="Secondary.TLabel")
         self.progress_label.pack(anchor="w", pady=(0, 10))
-        self.review_body = ttk.Frame(self.review_tab)
-        self.review_body.pack(fill="both", expand=True)
+        self.review_footer = ttk.Frame(self.review_tab)
+        self.review_footer.pack(side="bottom",fill="x",pady=(6,0))
+        ttk.Button(self.review_footer,text="Previous",command=self.previous).pack(side="left")
+        ttk.Button(self.review_footer,text="Next / skip",command=self.skip).pack(side="left",padx=5)
+        ttk.Button(self.review_footer,text="Mark Complete",style="Primary.TButton",command=self.complete).pack(side="right")
+        self.review_scroll = ttk.Frame(self.review_tab)
+        self.review_scroll.pack(fill="both",expand=True)
+        canvas = tk.Canvas(self.review_scroll,bg="#f4f6fa",highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self.review_scroll,orient="vertical",command=canvas.yview)
+        scrollbar.pack(side="right",fill="y")
+        canvas.pack(side="left",fill="both",expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        self.review_body = ttk.Frame(canvas)
+        window = canvas.create_window((0,0),window=self.review_body,anchor="nw")
+        self.review_body.bind("<Configure>",lambda e:canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",lambda e:canvas.itemconfigure(window,width=e.width))
+        self.review_canvas = canvas
+        def wheel(event):
+            if self.tabs.select()==str(self.review_tab) and self.review_scroll.winfo_ismapped():
+                canvas.yview_scroll(-int(event.delta/120),"units")
+        self.bind_all("<MouseWheel>",wheel,add="+")
         self.date_label = ttk.Label(self.review_body, style="Secondary.TLabel")
         self.date_label.pack(anchor="w", pady=(0, 7))
         self.desc_label = ttk.Label(self.review_body, style="Hero.TLabel", wraplength=760)
@@ -524,8 +546,10 @@ class TransactionReviewApp(tk.Tk):
         ttk.Label(self.review_body, text="Notes (optional)").pack(anchor="w")
         self.note_box = tk.Text(self.review_body, height=3, wrap="word", relief="solid", bd=1, font=("Arial", 11))
         self.note_box.pack(fill="x", pady=(5, 12))
-        ttk.Label(self.review_body, text="Shared expense — who owes you for this charge?").pack(anchor="w")
-        split_form = ttk.Frame(self.review_body)
+        self.split_panel = ttk.Frame(self.review_body)
+        self.split_toggle = ttk.Button(self.review_body,text="+ Shared expense",command=self.toggle_split)
+        self.split_toggle.pack(anchor="w",pady=4)
+        split_form = ttk.Frame(self.split_panel)
         split_form.pack(fill="x", pady=(7, 7))
         self.person_var = tk.StringVar()
         self.share_amount_var = tk.StringVar()
@@ -536,17 +560,19 @@ class TransactionReviewApp(tk.Tk):
         self.amount_entry.pack(side="left", padx=(0, 8))
         ttk.Button(split_form, text="Add person", command=self.add_split).pack(side="left", padx=(0, 8))
         ttk.Button(split_form, text="Remove selected", command=self.remove_split).pack(side="left")
-        ttk.Label(self.review_body, text="Enter the person's name and the exact amount they owe (e.g., Alex / 12.50).", style="Secondary.TLabel").pack(anchor="w", pady=(0, 6))
-        self.split_tree = ttk.Treeview(self.review_body, columns=("person", "owed", "paid", "remaining"), show="headings", height=4, selectmode="browse")
+        ttk.Label(self.split_panel, text="Enter the person's name and the exact amount they owe (e.g., Alex / 12.50).", style="Secondary.TLabel").pack(anchor="w", pady=(0, 6))
+        self.split_tree = ttk.Treeview(self.split_panel, columns=("person", "owed", "paid", "remaining"), show="headings", height=3, selectmode="browse")
         for key, title, width in [("person", "Person", 230), ("owed", "Owes", 110), ("paid", "Repaid", 110), ("remaining", "Remaining", 130)]:
             self.split_tree.heading(key, text=title)
             self.split_tree.column(key, width=width, stretch=True)
         self.split_tree.pack(fill="both", expand=True)
-        footer = ttk.Frame(self.review_body)
-        footer.pack(fill="x", pady=(17, 0))
-        ttk.Button(footer, text="Previous", command=self.previous).pack(side="left")
-        ttk.Button(footer, text="Next / skip", command=self.skip).pack(side="left")
-        ttk.Button(footer, text="Save and mark done  ✓", style="Primary.TButton", command=self.complete).pack(side="right")
+    def toggle_split(self):
+        if self.split_panel.winfo_manager():
+            self.split_panel.pack_forget()
+            self.split_toggle.configure(text="+ Shared expense")
+        else:
+            self.split_panel.pack(fill="x")
+            self.split_toggle.configure(text="− Shared expense")
 
     def _build_owed(self):
         ttk.Label(self.owed_tab, text="Track repayments separately from the review inbox.", style="Secondary.TLabel").pack(anchor="w", pady=(0, 10))
@@ -583,14 +609,18 @@ class TransactionReviewApp(tk.Tk):
         if not rows:
             self.current_id = None
             self.progress_label.configure(text="No matching pending transactions")
-            self.review_body.pack_forget()
+            self.review_scroll.pack_forget()
+            self.review_footer.pack_forget()
             if not hasattr(self, "empty_review_label"):
                 self.empty_review_label = ttk.Label(self.review_tab, text="No matching transactions. Adjust filters or import a statement.", style="Hero.TLabel")
             self.empty_review_label.pack(anchor="center", pady=70)
             return
         if hasattr(self, "empty_review_label"):
             self.empty_review_label.pack_forget()
-        self.review_body.pack(fill="both", expand=True)
+        if not self.review_footer.winfo_manager():
+            self.review_footer.pack(side="bottom",fill="x",pady=(6,0))
+        if not self.review_scroll.winfo_manager():
+            self.review_scroll.pack(fill="both",expand=True)
         if self.current_id is not None:
             match = next((i for i, row in enumerate(rows) if row["id"] == self.current_id), None)
             if match is not None:
@@ -614,6 +644,11 @@ class TransactionReviewApp(tk.Tk):
         self.person_var.set("")
         self.share_amount_var.set("")
         self.refresh_splits()
+        self.review_canvas.yview_moveto(0)
+        if self.draft_shares and not self.split_panel.winfo_manager():
+            self.toggle_split()
+        elif not self.draft_shares and self.split_panel.winfo_manager():
+            self.toggle_split()
 
     def refresh_splits(self):
         self.split_tree.delete(*self.split_tree.get_children())
