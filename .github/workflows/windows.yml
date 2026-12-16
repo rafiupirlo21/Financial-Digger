@@ -1,0 +1,50 @@
+name: Windows installer
+on:
+  push:
+    branches: [main]
+    paths: [transaction_review.py]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: pwsh
+        run: |
+          $source = Get-Content transaction_review.py -Raw
+          if ($source -notmatch 'VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"') { throw 'Invalid version' }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag and source version differ' }
+          "FD_VERSION=$version" >> $env:GITHUB_ENV
+          Set-Content release_repo.txt $env:GITHUB_REPOSITORY -Encoding ascii
+          python test_core.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install pyinstaller==6.11.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm --onefile --windowed --name FinancialDigger --add-data 'release_repo.txt;.' transaction_review.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-installer
+          path: output/FinancialDigger-Setup.exe
+          if-no-files-found: error
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "v$env:FD_VERSION"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host 'Version already published; increment VERSION for a new release.'; exit 0 }
+          gh release create $tag output/FinancialDigger-Setup.exe --target $env:GITHUB_SHA --generate-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
