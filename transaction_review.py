@@ -18,12 +18,12 @@ import re
 import sqlite3
 import tkinter as tk
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 APP_DIR = Path.home() / ".transaction_review"
 DB_PATH = APP_DIR / "ledger.sqlite3"
 CATEGORIES = [
@@ -196,6 +196,40 @@ class Ledger:
     def query(self, sql: str, args: tuple = ()): 
         return self.connection.execute(sql, args).fetchall()
 
+    def filtered(self, filters=None, status=None):
+        f = filters or {}
+        sql = """SELECT t.*, COALESCE(s.total,0) AS shared,
+                 COALESCE(s.remaining,0) AS remaining FROM transactions t
+                 LEFT JOIN (SELECT transaction_id, SUM(amount_cents) total,
+                 SUM(amount_cents-paid_cents) remaining FROM shares GROUP BY transaction_id) s
+                 ON s.transaction_id=t.id WHERE 1=1"""
+        args = []
+        for key, column, op in (("from","trans_date",">="),("to","trans_date","<="),
+                                ("account","account","="),("category","category","="),
+                                ("location","recorded_location","=")):
+            if f.get(key) and f[key] != "All":
+                sql += f" AND t.{column} {op} ?"
+                args.append(f[key])
+        if status:
+            sql += " AND t.status=?"
+            args.append(status)
+        if f.get("search"):
+            sql += " AND instr(lower(t.description || ' ' || t.notes), lower(?)) > 0"
+            args.append(f["search"])
+        for key, op in (("min",">="),("max","<=")):
+            if f.get(key):
+                sql += f" AND abs(t.amount_cents) {op} ?"
+                args.append(abs(cents(f[key])))
+        sql += {"Personal only":" AND COALESCE(s.total,0)=0",
+                "Shared only":" AND COALESCE(s.total,0)>0",
+                "Awaiting repayment":" AND COALESCE(s.remaining,0)>0",
+                "Fully reimbursed":" AND COALESCE(s.total,0)>0 AND COALESCE(s.remaining,0)=0"}.get(f.get("split"),"")
+        sql += " ORDER BY " + {"Newest first":"t.trans_date DESC,t.id DESC",
+                "Largest amount first":"abs(t.amount_cents) DESC,t.id",
+                "Smallest amount first":"abs(t.amount_cents),t.id",
+                "Merchant A-Z":"t.description COLLATE NOCASE,t.id"}.get(f.get("sort"),"t.trans_date,t.id")
+        return self.query(sql, tuple(args))
+
     def pending(self):
         return self.query("SELECT * FROM transactions WHERE status='pending' ORDER BY id")
 
@@ -276,6 +310,12 @@ class TransactionReviewApp(tk.Tk):
         self.queue_cursor = 0
         self.draft_shares: list[dict] = []
         self.show_settled = tk.BooleanVar(value=False)
+        self.filters = {"sort":"Oldest first","status":"Pending"}
+        self.filter_path = APP_DIR / "filters.json"
+        try:
+            self.filters.update(json.loads(self.filter_path.read_text()))
+        except (OSError, ValueError, TypeError):
+            pass
         self._style()
         self._build()
         self.refresh_everything()
@@ -341,6 +381,7 @@ class TransactionReviewApp(tk.Tk):
         ttk.Button(heading, text="Import bank CSV", style="Primary.TButton", command=self.import_csv).pack(side="right")
         self.summary_label = ttk.Label(outer, style="Secondary.TLabel")
         self.summary_label.pack(anchor="w", pady=(0, 16))
+        self._build_filters(outer)
         self.tabs = ttk.Notebook(outer)
         self.tabs.pack(fill="both", expand=True)
         self.review_tab = ttk.Frame(self.tabs, padding=(12, 20))
@@ -353,6 +394,110 @@ class TransactionReviewApp(tk.Tk):
         self._build_review()
         self._build_owed()
         self._build_done()
+
+    def _build_filters(self, outer):
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Filters & sorting", command=self.toggle_filters).pack(side="left")
+        self.filter_summary = ttk.Label(bar, style="Secondary.TLabel")
+        self.filter_summary.pack(side="left", padx=8)
+        self.filter_panel = ttk.Frame(outer, padding=4)
+        self.filter_vars = {}
+        accounts = ["All"] + [r[0] for r in self.ledger.query("SELECT DISTINCT account FROM transactions ORDER BY account")]
+        fields = [
+            ("search","Search",None), ("from","From (YYYY-MM-DD)",None),
+            ("to","To (YYYY-MM-DD)",None), ("sort","Order",["Oldest first","Newest first","Largest amount first","Smallest amount first","Merchant A-Z"]),
+            ("status","Status",["Pending","Completed","All"]), ("account","Account",accounts),
+            ("category","Category",["All"]+CATEGORIES), ("location","Recorded in",["All","Not recorded yet","iPad Notes","Splitwise","Both"]),
+            ("split","Shared expenses",["All","Personal only","Shared only","Awaiting repayment","Fully reimbursed"]),
+            ("min","Min amount",None), ("max","Max amount",None)]
+        for i,(key,label,choices) in enumerate(fields):
+            cell = ttk.Frame(self.filter_panel)
+            cell.grid(row=i//4,column=i%4,sticky="ew",padx=3,pady=2)
+            self.filter_panel.columnconfigure(i%4,weight=1)
+            ttk.Label(cell,text=label).pack(anchor="w")
+            var = tk.StringVar(value=self.filters.get(key, choices[0] if choices else ""))
+            self.filter_vars[key] = var
+            if choices:
+                widget = ttk.Combobox(cell,textvariable=var,values=choices,state="readonly",width=18)
+                if key == "account":
+                    self.filter_account = widget
+            else:
+                widget = ttk.Entry(cell,textvariable=var,width=18)
+            widget.pack(fill="x")
+        controls = ttk.Frame(self.filter_panel)
+        controls.grid(row=3,column=0,columnspan=4,sticky="ew")
+        ttk.Button(controls,text="Apply",command=self.apply_filters).pack(side="left")
+        ttk.Button(controls,text="Reset",command=self.reset_filters).pack(side="left")
+        ttk.Button(controls,text="This month",command=lambda:self.quick_filter("month")).pack(side="left")
+        ttk.Button(controls,text="Not recorded",command=lambda:self.quick_filter("record")).pack(side="left")
+        ttk.Button(controls,text="Outstanding",command=lambda:self.quick_filter("owed")).pack(side="left")
+
+    def toggle_filters(self):
+        if self.filter_panel.winfo_manager():
+            self.filter_panel.pack_forget()
+        else:
+            self.filter_account.configure(values=["All"]+[r[0] for r in self.ledger.query("SELECT DISTINCT account FROM transactions ORDER BY account")])
+            self.filter_panel.pack(fill="x",before=self.tabs)
+
+    def apply_filters(self):
+        f = {k:v.get().strip() for k,v in self.filter_vars.items()}
+        try:
+            for key in ("from","to"):
+                if f[key]:
+                    f[key] = date.fromisoformat(f[key]).isoformat()
+            if f["from"] and f["to"] and f["from"] > f["to"]:
+                raise ValueError("Start date must precede end date")
+            for key in ("min","max"):
+                if f[key] and cents(f[key]) < 0:
+                    raise ValueError("Amount limits must be nonnegative")
+            if f["min"] and f["max"] and cents(f["min"]) > cents(f["max"]):
+                raise ValueError("Minimum exceeds maximum")
+        except ValueError as exc:
+            messagebox.showerror("Invalid filter",str(exc))
+            return
+        if self.current_id is not None and not messagebox.askyesno("Apply filters","Unsaved review edits will be discarded. Continue?"):
+            return
+        self.filters = f
+        try:
+            self.filter_path.write_text(json.dumps(f))
+        except OSError:
+            pass
+        self.current_id = None
+        self.queue_cursor = 0
+        self.filter_panel.pack_forget()
+        self.refresh_everything()
+        if f["status"] == "Completed":
+            self.tabs.select(self.done_tab)
+        else:
+            self.tabs.select(self.review_tab)
+
+    def reset_filters(self):
+        for k,v in self.filter_vars.items():
+            v.set({"sort":"Oldest first","status":"Pending","account":"All","category":"All","location":"All","split":"All"}.get(k,""))
+        self.apply_filters()
+
+    def quick_filter(self, kind):
+        if kind == "month":
+            today = date.today()
+            self.filter_vars["from"].set(today.replace(day=1).isoformat())
+            self.filter_vars["to"].set(((today.replace(day=28)+timedelta(days=4)).replace(day=1)-timedelta(days=1)).isoformat())
+        elif kind == "record":
+            self.filter_vars["location"].set("Not recorded yet")
+        else:
+            self.filter_vars["split"].set("Awaiting repayment")
+            self.filter_vars["status"].set("All")
+        self.apply_filters()
+
+    def review_rows(self):
+        return self.ledger.filtered(self.filters,"pending") if self.filters.get("status") != "Completed" else []
+
+    def previous(self):
+        rows = self.review_rows()
+        if len(rows)>1 and messagebox.askyesno("Previous","Discard unsaved edits and move back?"):
+            self.queue_cursor = (self.queue_cursor-1)%len(rows)
+            self.current_id = None
+            self.refresh_review()
 
     def _build_review(self):
         self.progress_label = ttk.Label(self.review_tab, style="Secondary.TLabel")
@@ -399,7 +544,8 @@ class TransactionReviewApp(tk.Tk):
         self.split_tree.pack(fill="both", expand=True)
         footer = ttk.Frame(self.review_body)
         footer.pack(fill="x", pady=(17, 0))
-        ttk.Button(footer, text="Skip for now", command=self.skip).pack(side="left")
+        ttk.Button(footer, text="Previous", command=self.previous).pack(side="left")
+        ttk.Button(footer, text="Next / skip", command=self.skip).pack(side="left")
         ttk.Button(footer, text="Save and mark done  ✓", style="Primary.TButton", command=self.complete).pack(side="right")
 
     def _build_owed(self):
@@ -424,18 +570,22 @@ class TransactionReviewApp(tk.Tk):
     def refresh_everything(self):
         pending, done, owed = self.ledger.counts()
         self.summary_label.configure(text=f"{pending} to review    •    {done} completed    •    {money(owed)} still owed to you    •    Stored only on this computer")
+        selected = self.ledger.filtered(self.filters, {"Pending":"pending","Completed":"done"}.get(self.filters.get("status")))
+        spent = sum(max(0,r["amount_cents"]) for r in selected)
+        received = sum(max(0,-r["amount_cents"]) for r in selected)
+        self.filter_summary.configure(text=f"{len(selected)} matches | Spent {money(spent)} | Received {money(received)} | Owed {money(sum(r['remaining'] for r in selected))}")
         self.refresh_review()
         self.refresh_owed()
         self.refresh_done()
 
     def refresh_review(self):
-        rows = self.ledger.pending()
+        rows = self.review_rows()
         if not rows:
             self.current_id = None
-            self.progress_label.configure(text="All caught up")
+            self.progress_label.configure(text="No matching pending transactions")
             self.review_body.pack_forget()
             if not hasattr(self, "empty_review_label"):
-                self.empty_review_label = ttk.Label(self.review_tab, text="✓  Nothing left to review. Import a CSV or add a transaction.", style="Hero.TLabel")
+                self.empty_review_label = ttk.Label(self.review_tab, text="No matching transactions. Adjust filters or import a statement.", style="Hero.TLabel")
             self.empty_review_label.pack(anchor="center", pady=70)
             return
         if hasattr(self, "empty_review_label"):
@@ -516,8 +666,10 @@ class TransactionReviewApp(tk.Tk):
         self.refresh_everything()
 
     def skip(self):
-        rows = self.ledger.pending()
+        rows = self.review_rows()
         if len(rows) > 1:
+            if not messagebox.askyesno("Next","Discard unsaved edits and move forward?"):
+                return
             self.queue_cursor = (self.queue_cursor + 1) % len(rows)
             self.current_id = None
             self.refresh_review()
@@ -561,7 +713,7 @@ class TransactionReviewApp(tk.Tk):
         self.refresh_everything()
 
     def refresh_done(self):
-        rows = self.ledger.query("SELECT * FROM transactions WHERE status='done' ORDER BY reviewed_at DESC, id DESC")
+        rows = self.ledger.filtered(self.filters,"done") if self.filters.get("status") != "Pending" else self.ledger.filtered(self.filters,"done")
         self.done_tree.delete(*self.done_tree.get_children())
         for row in rows:
             self.done_tree.insert("", "end", iid=str(row["id"]), values=(
