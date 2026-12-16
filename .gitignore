@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.sqlite*
+*.db
+.env
+build/
+dist/
+output/
+release_repo.txt
+*.spec
